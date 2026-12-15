@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.18 - 2026-12-15
+
+- **`internal/pia`, `internal/relay`**: reject and guard against 0-byte `RelData` frames so empty reliable data payloads are dropped cleanly instead of panicking on `r.Payload[0]`.
+- **`internal/relay`**: track per-peer last-seen timestamps, evict idle peers after `PeerTTL` (default 60 s), expire legs cleanly once idle, and re-match a reconnecting console from the same NAT `ip:port` to a newly registered leg; also use a monotonic leg ID counter and synchronized `hostLeg.Stats()`.
+- **`internal/relay`**: synchronize `st.hello` reads/writes and peer eviction checks under `h.mu` in the greet goroutine.
+- **Tests**: added regression and `-race` tests for 0-byte `RelData` frames, idle peer eviction and reconnect from the same `ip:port`, and concurrent `st.hello` access.
+
 ## v0.2.16 - 2026-11-13
 
 - `rudp` rebuilt on the first RUDP packets ever captured from a real PS3 (run live10, a Terraria host: its SYN and its reset; research

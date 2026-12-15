@@ -25,8 +25,9 @@ type hostLeg struct {
 	// OnGame receives every Terraria message the console sends (the relay forwards it to the other leg).
 	OnGame func(peer string, msg []byte)
 	// Greet makes the leg act as the Terraria host itself (PlayerId, request player info): test mode, no other leg.
-	Greet   bool
-	stats   Stats
+	Greet      bool
+	greetDelay time.Duration // optional override for tests (default 2s)
+	stats      Stats
 	start   time.Time
 	ours    map[string]uint32 // peer -> ack id of our inverse request
 	done    map[string]bool   // peer -> our response sent
@@ -50,6 +51,26 @@ type Stats struct{ PacketsIn, PacketsOut, GameIn int64 }
 
 func newHostLeg(conn net.PacketConn, key []byte, pid uint32, self netip.AddrPort, capture func([]byte, string, bool)) *hostLeg {
 	return &hostLeg{conn: conn, key: key, pid: pid, self: self, capture: capture, start: time.Now(), ours: map[string]uint32{}, done: map[string]bool{}, info: map[string]*pia.ConnRequest{}, conn1: map[string]uint8{}, pkt: map[string]uint16{}, rel: map[string]*relState{}, joinAck: map[string]uint32{}}
+}
+
+// Stats returns a thread-safe snapshot of the leg's counters.
+func (h *hostLeg) Stats() Stats {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stats
+}
+
+// dropPeer releases per-peer protocol state when a peer is evicted or moves to a new leg.
+func (h *hostLeg) dropPeer(peer string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.ours, peer)
+	delete(h.done, peer)
+	delete(h.info, peer)
+	delete(h.conn1, peer)
+	delete(h.pkt, peer)
+	delete(h.rel, peer)
+	delete(h.joinAck, peer)
 }
 
 func rnd32() uint32 {
@@ -192,21 +213,32 @@ func (h *hostLeg) handle(b []byte, from net.Addr) {
 				}
 				// The client creates the host's gamer on its next session sync, a moment after the mesh join; a PlayerId that
 				// arrives earlier is acked by PIA and dropped by the game. Greet after a short delay and repeat until Hello.
-				st := h.rel[peer]
-				go func() {
-					if !h.Greet {
-						return
+				if h.Greet {
+					st := h.rel[peer]
+					delay := h.greetDelay
+					if delay <= 0 {
+						delay = 2 * time.Second
 					}
-					for i := 0; i < 6 && !st.hello; i++ {
-						time.Sleep(2 * time.Second)
-						h.mu.Lock()
-						if !st.hello {
+					go func() {
+						for i := 0; i < 6; i++ {
+							h.mu.Lock()
+							done := st.hello || h.rel[peer] != st
+							h.mu.Unlock()
+							if done {
+								return
+							}
+							time.Sleep(delay)
+							h.mu.Lock()
+							if st.hello || h.rel[peer] != st {
+								h.mu.Unlock()
+								return
+							}
 							log.Printf("host leg: %s Terraria PlayerId slot 1 (try %d)", peer, i+1)
 							h.sendGame(from, 0, []byte{0x00, 0x01})
+							h.mu.Unlock()
 						}
-						h.mu.Unlock()
-					}
-				}()
+					}()
+				}
 			}
 		case s.Response != nil:
 			log.Printf("host leg: %s connection response result %d version %d platform %d token %q player %q", peer,
@@ -228,6 +260,9 @@ func (h *hostLeg) handle(b []byte, from net.Addr) {
 // sendGame sends one Terraria message to the joiner over the reliable channel (port 1).
 func (h *hostLeg) sendGame(to net.Addr, theirTimer uint16, payload []byte) {
 	st := h.rel[to.String()]
+	if st == nil {
+		return
+	}
 	m := pia.ReliableMsg{Flags: pia.RelData | pia.RelLast, Seq: st.sendSeq, Ack: st.recvNext, Payload: payload}
 	st.pending[st.sendSeq] = m.Marshal()
 	st.sendSeq++
@@ -248,7 +283,7 @@ func (h *hostLeg) reliable(from net.Addr, theirTimer uint16, m pia.Message) {
 			delete(st.pending, seq)
 		}
 	}
-	if !r.IsData() {
+	if !r.IsData() || len(r.Payload) == 0 {
 		return
 	}
 	if r.Seq == st.recvNext {

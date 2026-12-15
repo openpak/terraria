@@ -46,10 +46,11 @@ func ParseReliable(p []byte) (ReliableMsg, error) {
 	if len(p) < ReliableHdrLen {
 		return ReliableMsg{}, ErrReliable
 	}
+	flags := binary.BigEndian.Uint16(p)
 	n := int(binary.BigEndian.Uint16(p[2:]))
-	if len(p) != ReliableHdrLen+n || n > RelMaxPayload {
+	if len(p) != ReliableHdrLen+n || n > RelMaxPayload || (flags&RelData != 0 && n == 0) {
 		return ReliableMsg{}, ErrReliable
 	}
-	return ReliableMsg{Flags: binary.BigEndian.Uint16(p), Seq: binary.BigEndian.Uint32(p[8:]), Ack: binary.BigEndian.Uint32(p[12:]),
+	return ReliableMsg{Flags: flags, Seq: binary.BigEndian.Uint32(p[8:]), Ack: binary.BigEndian.Uint32(p[12:]),
 		Extra: binary.BigEndian.Uint64(p[16:]), Payload: append([]byte(nil), p[ReliableHdrLen:]...)}, nil
 }

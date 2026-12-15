@@ -27,12 +27,13 @@ type LegSpec struct {
 }
 
 type leg struct {
-	id    int64
-	spec  LegSpec
-	key   []byte
-	host  *hostLeg
-	added time.Time
-	peers map[string]bool
+	id            int64
+	spec          LegSpec
+	key           []byte
+	host          *hostLeg
+	added         time.Time
+	peers         map[string]time.Time // peer addr -> last-seen timestamp
+	everConnected bool
 }
 
 // Relay owns the UDP socket of the Wii U leg.
@@ -42,12 +43,15 @@ type Relay struct {
 	Store  *store.Store
 	// Greet: legs act as the Terraria host themselves (test mode until the PS3 leg forwards a real host).
 	Greet bool
-	// LegTTL: an unconnected leg is dropped after this long.
+	// LegTTL: an idle leg with no active peers is dropped after this long (default 2m).
 	LegTTL time.Duration
+	// PeerTTL: a silent peer is evicted from its leg after this long (default 60s).
+	PeerTTL time.Duration
 
 	mu    sync.Mutex
 	legs  map[int64]*leg
 	peers map[string]*leg
+	next  int64
 }
 
 // Register adds a leg and returns its id.
@@ -69,9 +73,10 @@ func (r *Relay) Register(ctx context.Context, s LegSpec) (int64, error) {
 		r.legs, r.peers = map[int64]*leg{}, map[string]*leg{}
 	}
 	if id == 0 {
-		id = int64(len(r.legs) + 1)
+		r.next++
+		id = r.next
 	}
-	l := &leg{id: id, spec: s, key: key, added: time.Now(), peers: map[string]bool{}}
+	l := &leg{id: id, spec: s, key: key, added: time.Now(), peers: map[string]time.Time{}}
 	l.host = newHostLeg(r.Conn, key, s.HostPID, r.Public, nil)
 	l.host.Greet = r.Greet
 	l.host.OnGame = func(peer string, msg []byte) {} // the PS3 leg plugs in here
@@ -86,7 +91,7 @@ func (r *Relay) Legs() []map[string]any {
 	defer r.mu.Unlock()
 	var out []map[string]any
 	for _, l := range r.legs {
-		st := l.host.stats
+		st := l.host.Stats()
 		out = append(out, map[string]any{"id": l.id, "core_session": l.spec.CoreSession, "gathering": l.spec.Gathering,
 			"host_pid": l.spec.HostPID, "peers": len(l.peers), "packets_in": st.PacketsIn, "packets_out": st.PacketsOut, "game_in": st.GameIn})
 	}
@@ -114,30 +119,59 @@ func (r *Relay) Serve(ctx context.Context) error {
 	}
 }
 
-// legFor returns the peer's leg, matching a new peer by signature against the legs that have no peer yet.
+// legFor returns the peer's leg, refreshing its last-seen timestamp or re-matching it by signature when it joins a new leg.
 func (r *Relay) legFor(b []byte, peer string) *leg {
+	var dropHost *hostLeg
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if l := r.peers[peer]; l != nil {
-		return l
+	now := time.Now()
+	prev := r.peers[peer]
+	if prev != nil {
+		if _, err := pia.Decode(b, prev.key); err == nil {
+			prev.peers[peer] = now
+			r.mu.Unlock()
+			return prev
+		}
 	}
 	for _, l := range r.legs {
+		if l == prev {
+			continue
+		}
 		if _, err := pia.Decode(b, l.key); err == nil {
+			if prev != nil {
+				delete(prev.peers, peer)
+				dropHost = prev.host
+			}
 			r.peers[peer] = l
-			l.peers[peer] = true
+			l.peers[peer] = now
+			l.everConnected = true
 			log.Printf("relay: leg %d: console %s connected", l.id, peer)
 			if r.Store != nil {
 				go r.Store.Connected(context.Background(), l.id, peer)
 			}
+			r.mu.Unlock()
+			if dropHost != nil {
+				dropHost.dropPeer(peer)
+			}
 			return l
 		}
 	}
+	r.mu.Unlock()
 	return nil
 }
 
-// housekeeping persists counters and drops legs that never connected.
+// housekeeping persists counters, evicts idle peers, and drops idle legs.
 func (r *Relay) housekeeping(ctx context.Context) {
-	t := time.NewTicker(30 * time.Second)
+	interval := 30 * time.Second
+	if r.LegTTL > 0 && r.LegTTL < interval {
+		interval = r.LegTTL
+	}
+	if r.PeerTTL > 0 && r.PeerTTL < interval {
+		interval = r.PeerTTL
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
@@ -145,24 +179,55 @@ func (r *Relay) housekeeping(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		ttl := r.LegTTL
-		if ttl == 0 {
-			ttl = 2 * time.Minute
-		}
-		r.mu.Lock()
-		for id, l := range r.legs {
-			st := l.host.stats
-			if r.Store != nil {
-				r.Store.Counters(ctx, id, st.PacketsIn, st.PacketsOut, st.GameIn)
-			}
-			if len(l.peers) == 0 && time.Since(l.added) > ttl {
-				delete(r.legs, id)
-				if r.Store != nil {
-					r.Store.End(ctx, id, "never connected")
+		r.sweep(ctx)
+	}
+}
+
+func (r *Relay) sweep(ctx context.Context) {
+	ttl := r.LegTTL
+	if ttl == 0 {
+		ttl = 2 * time.Minute
+	}
+	peerTTL := r.PeerTTL
+	if peerTTL == 0 {
+		peerTTL = 60 * time.Second
+	}
+	type evictedPeer struct {
+		host *hostLeg
+		peer string
+	}
+	var evicted []evictedPeer
+	r.mu.Lock()
+	now := time.Now()
+	for id, l := range r.legs {
+		for peer, last := range l.peers {
+			if now.Sub(last) > peerTTL {
+				delete(l.peers, peer)
+				if r.peers[peer] == l {
+					delete(r.peers, peer)
 				}
-				log.Printf("relay: leg %d dropped, never connected", id)
+				evicted = append(evicted, evictedPeer{host: l.host, peer: peer})
+				log.Printf("relay: leg %d: peer %s idle, evicted", id, peer)
 			}
 		}
-		r.mu.Unlock()
+		st := l.host.Stats()
+		if r.Store != nil {
+			r.Store.Counters(ctx, id, st.PacketsIn, st.PacketsOut, st.GameIn)
+		}
+		if len(l.peers) == 0 && now.Sub(l.added) > ttl {
+			delete(r.legs, id)
+			reason := "never connected"
+			if l.everConnected {
+				reason = "idle"
+			}
+			if r.Store != nil {
+				r.Store.End(ctx, id, reason)
+			}
+			log.Printf("relay: leg %d dropped (%s)", id, reason)
+		}
+	}
+	r.mu.Unlock()
+	for _, ev := range evicted {
+		ev.host.dropPeer(ev.peer)
 	}
 }
